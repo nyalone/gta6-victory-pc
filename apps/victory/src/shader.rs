@@ -159,6 +159,19 @@ pub fn run(paths: Vec<PathBuf>, verbose: bool, disasm: bool) -> Result<()> {
                     }
                     None => "no parsable DXIL program".to_owned(),
                 } + &native;
+                // LOCAL: `VICTORY_DUMP=<hash digits>` writes the containers
+                // whose hash begins so to `<hash>.bin` in the working
+                // directory (to compile one program alone).
+                if let Ok(want) = std::env::var("VICTORY_DUMP") {
+                    let hash = blake3::hash(&bytes).to_hex();
+                    if !want.is_empty() && hash.starts_with(want.trim()) {
+                        let name = format!("{}.bin", &hash[..16]);
+                        match std::fs::write(&name, &bytes[..]) {
+                            Ok(()) => eprintln!("dumped {name} ({} B)", bytes.len()),
+                            Err(e) => eprintln!("could not write {name}: {e}"),
+                        }
+                    }
+                }
                 if verbose {
                     // As a run's log and a replay name it (`hash=`).
                     let hash = blake3::hash(&bytes).to_hex();
