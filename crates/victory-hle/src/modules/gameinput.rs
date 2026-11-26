@@ -1197,9 +1197,8 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
             if slot == 0 {
-                for vk in scripted() {
+                for vk in scripted().into_iter().chain(live()) {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
                         pad.buttons |= button;
                     }
@@ -1209,10 +1208,14 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
+            // Scripted and file-driven keys in every build (none unless
+            // set): runs measure and play release builds too.
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
+            for vk in live() {
+                if !down.contains(&vk) {
+                    down.push(vk);
+                }
+            }
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1250,26 +1253,49 @@ mod host {
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
+    /// A key's virtual key code by the names `VICTORY_KEYS` takes.
+    fn key_named(key: &str) -> Option<u8> {
+        Some(match key.trim() {
+            "Enter" => 0x0D,
+            "Esc" => 0x1B,
+            "Tab" => 0x09,
+            "Back" => 0x08,
+            "Up" => 0x26,
+            "Down" => 0x28,
+            "Left" => 0x25,
+            "Right" => 0x27,
+            k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => k.as_bytes()[0].to_ascii_uppercase(),
+            _ => return None,
+        })
+    }
+
+    /// `VICTORY_KEYS_FILE=<path>`: the keys named in that file (as
+    /// `VICTORY_KEYS` names them, separated by spaces, commas or lines) are
+    /// held while they are there, with or without focus: a program drives
+    /// the title by rewriting the file (read again every 30 ms at most).
+    fn live() -> Vec<u8> {
+        static PATH: LazyLock<Option<std::path::PathBuf>> =
+            LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE").map(std::path::PathBuf::from));
+        static HELD: std::sync::Mutex<(Option<Instant>, Vec<u8>)> = std::sync::Mutex::new((None, Vec::new()));
+        let Some(path) = PATH.as_ref() else {
+            return Vec::new();
+        };
+        let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+        if held.0.is_none_or(|at| at.elapsed() >= Duration::from_millis(30)) {
+            held.1 = std::fs::read_to_string(path)
+                .map(|text| text.split([' ', ',', '\n', '\r', '\t']).filter_map(key_named).collect())
+                .unwrap_or_default();
+            held.0 = Some(Instant::now());
+        }
+        held.1.clone()
+    }
+
     fn scripted() -> Vec<u8> {
         static SCRIPT: LazyLock<(Instant, Vec<(Duration, Duration, u8)>)> = LazyLock::new(|| {
             let list = std::env::var("VICTORY_KEYS").unwrap_or_default();
             let keys = list.split(',').filter_map(|entry| {
                 let (at, key) = entry.split_once(':')?;
-                let vk = match key.trim() {
-                    "Enter" => 0x0D,
-                    "Esc" => 0x1B,
-                    "Tab" => 0x09,
-                    "Back" => 0x08,
-                    "Up" => 0x26,
-                    "Down" => 0x28,
-                    "Left" => 0x25,
-                    "Right" => 0x27,
-                    k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => {
-                        k.as_bytes()[0].to_ascii_uppercase()
-                    }
-                    _ => return None,
-                };
+                let vk = key_named(key)?;
                 let time = |t: &str| Duration::try_from_secs_f64(t.trim().parse().ok()?).ok();
                 let (from, to) = match at.split_once('-') {
                     Some((from, to)) => (time(from)?, time(to)?),

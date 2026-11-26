@@ -155,12 +155,18 @@ pub extern "system" fn CreateWindowExA(
 /// limit without changing the title's render targets.
 fn fit(parent: HWND, x: i32, y: i32, width: i32, height: i32) -> (i32, i32, i32, i32) {
     let mut area = RECT::default();
-    // SAFETY: `area` receives the primary monitor's work area.
-    let known =
-        unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) };
+    let placed = window_area();
+    let known = match placed {
+        Some(a) => {
+            area = a;
+            1
+        }
+        // SAFETY: `area` receives the primary monitor's work area.
+        None => unsafe { wm::SystemParametersInfoW(wm::SPI_GETWORKAREA, 0, (&raw mut area).cast(), 0) },
+    };
     let limit = window_limit();
     let fitted = fit_with_limit(&area, width, height, limit);
-    if !parent.is_null() || known == 0 || fitted == (width, height) {
+    if !parent.is_null() || known == 0 || (fitted == (width, height) && placed.is_none()) {
         return (x, y, width, height);
     }
     tracing::info!(width, height, to = ?fitted, ?limit, "title window fitted to the screen");
@@ -207,6 +213,47 @@ fn fit_with_limit(
         bottom: (area.bottom - area.top).min(max_height),
     };
     fit_into(&bounded, width, height)
+}
+
+/// `VICTORY_WINDOW_AREA=X,Y,WIDTH,HEIGHT`: the screen area (desktop
+/// coordinates, another monitor's work area say) the title's window is
+/// fitted into and centred in, instead of the primary monitor's.
+fn window_area() -> Option<RECT> {
+    static AREA: std::sync::OnceLock<Option<RECT>> = std::sync::OnceLock::new();
+    *AREA.get_or_init(|| {
+        let value = std::env::var("VICTORY_WINDOW_AREA").ok()?;
+        let n: Vec<i32> = value.split(',').filter_map(|p| p.trim().parse().ok()).collect();
+        match n[..] {
+            [x, y, w, h] if w > 0 && h > 0 => Some(RECT { left: x, top: y, right: x + w, bottom: y + h }),
+            _ => {
+                tracing::warn!(value, "ignoring invalid VICTORY_WINDOW_AREA; expected X,Y,WIDTH,HEIGHT");
+                None
+            }
+        }
+    })
+}
+
+/// `VICTORY_WINDOW_NO_ACTIVATE=1`: the title's window is shown without
+/// taking the focus (someone works in another window meanwhile; input is
+/// scripted).
+fn no_activate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_WINDOW_NO_ACTIVATE").is_ok_and(|v| v == "1"))
+}
+
+/// A title shows its window: as asked, but not activated where the focus
+/// is not ours to take ([`no_activate`]).
+pub extern "system" fn ShowWindow(hwnd: HWND, command: i32) -> i32 {
+    let command = match command {
+        wm::SW_SHOWNORMAL | wm::SW_SHOW | wm::SW_RESTORE | wm::SW_SHOWDEFAULT | wm::SW_SHOWMAXIMIZED
+            if no_activate() =>
+        {
+            wm::SW_SHOWNOACTIVATE
+        }
+        c => c,
+    };
+    // SAFETY: the title's window and its own command.
+    unsafe { wm::ShowWindow(hwnd, command) }
 }
 
 /// `width` x `height` scaled down to fit `area`, or unchanged if it fits
@@ -398,6 +445,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(UnregisterAppConstrainedChangeNotification),
             hle_export!(CreateWindowExW),
             hle_export!(CreateWindowExA),
+            hle_export!(ShowWindow),
         ],
     }
 }
