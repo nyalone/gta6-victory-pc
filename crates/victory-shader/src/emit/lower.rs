@@ -301,6 +301,11 @@ struct Lower<'a> {
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
+    /// [`Lower::handles`] of buffer size queries, which share no handle with
+    /// an access: AMD's RDNA 4 driver (RX 9070 XT) faults in its shader
+    /// compiler when one buffer handle feeds both a size query whose result
+    /// is used and a load (upstream VIctory #2122, ported).
+    size_handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
     /// Element strides read from the host's table by heap slot
     /// ([`super::shader::SLOT_STRIDES`]), by block and descriptor load.
     strides: HashMap<(usize, Site, u8), V>,
@@ -2088,6 +2093,7 @@ impl<'a> Lower<'a> {
                 m
             },
             handles: HashMap::new(),
+            size_handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
             exported: vec![false; p.blocks.len()],
@@ -7164,6 +7170,16 @@ impl<'a> Lower<'a> {
         };
         let src = Source::Loaded { load: site, first };
         let h = self.handle(site, &src, false, props)?;
+        // A buffer's size through a handle of its own ([`Lower::size_handles`]);
+        // an image's stays shared with its accesses.
+        let h = if image.is_some() {
+            h
+        } else {
+            std::mem::swap(&mut self.handles, &mut self.size_handles);
+            let own = self.handle(site, &src, false, props);
+            std::mem::swap(&mut self.handles, &mut self.size_handles);
+            own?
+        };
         let c = self.cur;
         let i32t = self.s.t.i32;
         let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
