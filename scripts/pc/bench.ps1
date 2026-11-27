@@ -52,11 +52,11 @@ while (-not $p.HasExited -and ((Get-Date) - $t0).TotalSeconds -lt $Seconds) {
         "{0:n0},{1},{2}" -f ((Get-Date) - $t0).TotalSeconds, $Matches[1], $Matches[2] | Add-Content $csv
         # Menus (few draws) until the world has been seen: Enter now and
         # then (the scripted presses alone came too early when the title
-        # loaded slowly), every other time Down first (a button not in focus).
+        # loaded slowly), Enter only: other keys can reach the terms pages.
         if ([int]$Matches[2] -gt 1500) { $world = $true }
         $el = ((Get-Date) - $t0).TotalSeconds
         if (-not $world -and $el -gt 20 -and $el -lt 180 -and [int]$Matches[2] -lt 200 -and $env:VICTORY_KEYS_FILE) {
-            $k = if (($tries++ % 2) -eq 0) { 'Enter' } else { 'Down' }
+            $k = 'Enter'
             [IO.File]::WriteAllText($env:VICTORY_KEYS_FILE, $k); Start-Sleep -Milliseconds 400
             [IO.File]::WriteAllText($env:VICTORY_KEYS_FILE, '')
         }
