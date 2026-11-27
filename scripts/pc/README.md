@@ -17,7 +17,8 @@ copy of the title; nothing of the game is in this repository.
    target\diag\victory.exe warm
    ```
 4. Play: `scripts\pc\play.ps1` (second monitor, no focus taken; `-MainScreen`
-   for the main one). The numbers panel shows fps, frame time, GPU, VRAM and RAM.
+   for the main one; game volume 20%, `-Volume 0.5` for half). The numbers panel
+   shows fps, frame time, GPU, VRAM and RAM.
 
 ## What differs from the fork on this card
 
@@ -53,3 +54,4 @@ Driven through the keys file the build reads (`VICTORY_KEYS_FILE`, set by
 | `failwatch.ps1` | Picks "Skip checkpoint" when a mission-failed menu shows |
 | `waithud.ps1` | Waits until the HUD is back after a cutscene |
 | `bench.ps1` | Fixed-time benchmark from a save template, median frame time |
+| `volume.ps1 -Level 0.2` | The game's volume in the Windows mixer (kept by Windows for the program) |
