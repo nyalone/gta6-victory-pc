@@ -556,7 +556,7 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED | PLACED_WIDE) && host.copied_waits() {
                             out.wait.push(index);
                             continue;
                         }
@@ -1096,7 +1096,13 @@ struct Views {
     free: Vec<u32>,
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// LOCAL: where each shape is, by a 64-bit hash of it (the shape itself
+    /// is not kept a second time: buffer views of placed memory have a shape
+    /// for every size, thousands a second in the world, and the copy in a
+    /// tree of shapes was more than half of what each one cost); the shapes
+    /// whose hash another shape had first.
+    shape_index: std::collections::BTreeMap<u64, u32>,
+    shape_others: std::collections::BTreeMap<Shape, u32>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1110,7 +1116,16 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    shape_others: std::collections::BTreeMap::new(),
 });
+
+/// LOCAL: a shape's hash for [`Views::shape_index`].
+fn shape_hash(shape: &Shape) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::hash::DefaultHasher::new();
+    shape.hash(&mut h);
+    h.finish()
+}
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1130,6 +1145,13 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// memory, which lies below 1 TiB. The 22 bits above them number its shape.
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+/// LOCAL: a view of placed memory at a multiple of 16 bytes: its address in
+/// sixteens (36 bits, title memory below 1 TiB as above) and 26 bits for
+/// its shape, sixteen times the shapes [`PLACED`] has room for (which then
+/// holds only views at other addresses, while their shapes fit its 22 bits).
+const PLACED_WIDE: u32 = 3;
+const WIDE_ADDRESS_BITS: u32 = PLACED_ADDRESS_BITS - 4;
+const SHAPES_WIDE: usize = 1 << (62 - WIDE_ADDRESS_BITS);
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -1206,6 +1228,15 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
+    // LOCAL: a shader resource view's word 3 is the padding before its
+    // union (on 8 bytes), and a buffer one's word 9 the padding after its
+    // members: what the title's stack held, like the filler above.
+    if !unordered {
+        rest[3] = 0;
+        if rest[1] == 1 {
+            rest[9] = 0;
+        }
+    }
     (
         (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
@@ -1213,19 +1244,36 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
 }
 
 /// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// shape number `shape`; `None` if they cannot (LOCAL: an address at a
+/// multiple of 16 takes the wide kind, any other one a shape that fits the
+/// narrow kind's 22 bits).
+fn placed_words(shape: u32, address: u64) -> Option<[u32; 2]> {
+    if address >> PLACED_ADDRESS_BITS != 0 {
+        return None;
+    }
+    if address & 15 == 0 && (shape as usize) < SHAPES_WIDE {
+        return Some(kind_words(PLACED_WIDE, u64::from(shape) << WIDE_ADDRESS_BITS | address >> 4));
+    }
+    ((shape as usize) < SHAPES).then(|| kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address))
 }
 
 impl Views {
+    /// LOCAL: where `shape` is, if it is kept.
+    fn shape_at(&self, shape: &Shape) -> Option<u32> {
+        let &at = self.shape_index.get(&shape_hash(shape))?;
+        if self.shapes[at as usize] == *shape {
+            return Some(at);
+        }
+        self.shape_others.get(shape).copied()
+    }
+
     /// The number of `shape`, a new one if it is not there yet; `None` when
     /// the shapes are full (the view is then a table entry).
     fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
+        if let Some(at) = self.shape_at(&shape) {
             return Some(at);
         }
-        if self.shapes.len() >= SHAPES {
+        if self.shapes.len() >= SHAPES_WIDE {
             return None;
         }
         // LOCAL: which words make new shapes, against the shape made last
@@ -1243,7 +1291,7 @@ impl Views {
                     DIFFER[14 + i].fetch_add(1, Relaxed);
                 }
             }
-            if self.shapes.len().is_multiple_of(65_536) {
+            if self.shapes.len().is_multiple_of(1 << 20) {
                 let counts: Vec<u32> = DIFFER.iter().map(|c| c.load(Relaxed)).collect();
                 tracing::warn!(
                     shapes = self.shapes.len(),
@@ -1255,15 +1303,26 @@ impl Views {
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
+        match self.shape_index.entry(shape_hash(&shape)) {
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(at);
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {
+                self.shape_others.insert(shape, at);
+            }
+        }
         Some(at)
     }
 
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
+    /// The view of placed memory [`placed_words`] named, of kind `kind`.
+    fn placed_of(&self, kind: u32, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let (at, address) = if kind == PLACED_WIDE {
+            (payload >> WIDE_ADDRESS_BITS, (payload & ((1 << WIDE_ADDRESS_BITS) - 1)) << 4)
+        } else {
+            (payload >> PLACED_ADDRESS_BITS, payload & ((1 << PLACED_ADDRESS_BITS) - 1))
+        };
+        let &(unordered, resource, rest) = self.shapes.get(at as usize)?;
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -1320,11 +1379,11 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
+                    let known = views_read().shape_at(&shape);
                     let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    if let Some(words) = shape.and_then(|shape| placed_words(shape, address)) {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                        return words;
                     }
                 }
             }
@@ -1374,7 +1433,8 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + views.shape_index.len() as u64 * 24
+            + views.shape_others.len() as u64 * shape * 3 / 2,
         constants,
         placed,
         views.shapes.len() as u64,
@@ -1545,7 +1605,7 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        kind @ (PLACED | PLACED_WIDE) => views_read().placed_of(kind, i, generation),
         _ => None,
     }
 }
@@ -2026,9 +2086,13 @@ mod tests {
         let null = std::ptr::null();
         let slots = [0u64; 4];
         let at = slots.as_ptr() as u64;
-        // A resource description and a view no other test uses.
-        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // A resource description and a view no other test uses (LOCAL:
+        // without stack garbage in the filler and padding words, which a
+        // shape leaves out: `shape_of`).
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        (resource[1], resource[13]) = (0, 0);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        desc[3] = 0;
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
             View::Placed(_, r, _) => *r == resource,
@@ -2066,6 +2130,30 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// LOCAL: a placed view at a multiple of 16 bytes is named by the wide
+    /// kind, one elsewhere by the narrow one; both read back whole.
+    #[test]
+    fn placed_views_wide_and_narrow() {
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let mut resource: [u32; 14] = std::array::from_fn(|k| 0x5ab0_0000 + 0x10 * k as u32);
+        (resource[1], resource[13]) = (0, 0);
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x5ac0_0000 + k as u32);
+        desc[3] = 0;
+        // SAFETY: the slot is in `slots`.
+        let kind = || unsafe { (*(at as *const [u32; 3]))[2] } >> KIND_SHIFT;
+        for (address, wide) in [(0xd_4940_0000u64, true), (0xd_4940_0008, false), (0xff_ffff_fff0, true)] {
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            create_placed_srv(null, &resource, &desc, at);
+            assert_eq!(kind(), if wide { PLACED_WIDE } else { PLACED }, "{address:#x}");
+            assert_eq!(view(at), Some(View::Placed(false, resource, desc)), "{address:#x}");
+        }
     }
 
     /// A released resource's views go stale; the same view of a new
