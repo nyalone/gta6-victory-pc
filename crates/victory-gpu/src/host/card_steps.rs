@@ -526,6 +526,9 @@ struct Op {
     at: u64,
     level: u32,
     to: To,
+    /// LOCAL: a fill of a place the title writes after sending: read from
+    /// the gate's buffer ([`gate`]).
+    late: bool,
 }
 
 enum To {
@@ -627,6 +630,9 @@ struct Own {
     between: ID3D12Resource,
     /// What the buffer between held, read back ([`late`]).
     back: Option<ID3D12Resource>,
+    /// LOCAL: upload memory the gate fills with learned places' bytes
+    /// ([`gate`]), `BETWEEN` long, and where it is mapped.
+    late_up: Option<(ID3D12Resource, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -654,6 +660,9 @@ pub(super) struct Taken {
     /// The fills of the submission done on the CPU: upload memory, place,
     /// length ([`late`]).
     cpu: Vec<(usize, usize, usize)>,
+    /// LOCAL: what the gate copies before the card may run the submission
+    /// (to, from, bytes); empty: not gated ([`gate`]).
+    gated: Vec<(usize, usize, usize)>,
 }
 
 /// Places the title writes after the submission that reads them was sent.
@@ -788,9 +797,165 @@ mod late {
 /// Why a submission is refused for [`late`].
 const WRITTEN_LATE: &str = "a fill reads a place the title was found writing after sending";
 
+/// LOCAL: a submission whose fills read places the title writes after
+/// sending ([`late`]) is taken and sent at once all the same, behind a wait
+/// of the card on a fence of ours. A thread of ours waits until the flights
+/// before it have run, copies those places' bytes then (the title has
+/// written them by that time, as the console's card reads them when the
+/// draw runs), and signals the fence. Without it such a submission waited
+/// for every flight in the air before it was even prepared: at the boat,
+/// ray tracing off, 72 ms a frame with the waits against 52.7 without the
+/// learning that causes them (`VICTORY_CARD_STEPS_LEARN=0`, which brings
+/// back the stretched characters). `VICTORY_LATE_GATE=0`: as before.
+pub(super) mod gate {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock, mpsc};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Device, ID3D12Fence};
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+
+    /// Since the last frame-rate line: submissions gated, places the gate
+    /// copied, µs the gate waited for flights, gates opened at once (no
+    /// thread: the bytes copied when sent).
+    pub(super) static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_GATE").is_none_or(|v| v != "0"))
+    }
+
+    struct Fence(ID3D12Fence);
+    // SAFETY: D3D12 fences are free-threaded.
+    unsafe impl Send for Fence {}
+    // SAFETY: as above.
+    unsafe impl Sync for Fence {}
+
+    struct Job {
+        /// The gate's value that opens it.
+        value: u64,
+        /// The fence the flights before signal, and the value they reach.
+        after: Fence,
+        after_value: u64,
+        /// (to, from, bytes).
+        copies: Vec<(usize, usize, usize)>,
+    }
+
+    struct Gate {
+        fence: Fence,
+        /// The last value handed out, and the gate thread's line.
+        next: Mutex<(u64, mpsc::Sender<Job>)>,
+    }
+
+    static GATE: OnceLock<Option<Gate>> = OnceLock::new();
+
+    fn gate(device: &ID3D12Device) -> Option<&'static Gate> {
+        GATE.get_or_init(|| {
+            // SAFETY: a plain creation.
+            let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.ok()?;
+            let (tx, rx) = mpsc::channel::<Job>();
+            let theirs = Fence(fence.clone());
+            std::thread::Builder::new().name("victory-late-gate".into()).spawn(move || run(&rx, &theirs)).ok()?;
+            tracing::info!("card steps: fills of places the title writes after sending get their bytes behind the flights before them, the card waiting for them (VICTORY_LATE_GATE)");
+            Some(Gate {
+                fence: Fence(fence),
+                next: Mutex::new((0, tx)),
+            })
+        })
+        .as_ref()
+    }
+
+    fn copy(copies: &[(usize, usize, usize)]) {
+        let mut bytes = Vec::new();
+        for &(to, from, len) in copies {
+            bytes.clear();
+            bytes.resize(len, 0);
+            if crate::host::read_into(from as *const u8, &mut bytes) {
+                // SAFETY: upload memory of a submission the card has not run
+                // (it waits for the gate), `len` bytes at `to`.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, len) };
+            }
+        }
+    }
+
+    fn run(rx: &mpsc::Receiver<Job>, fence: &Fence) {
+        // SAFETY: an unnamed auto-reset event.
+        let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
+        for job in rx {
+            let began = std::time::Instant::now();
+            // SAFETY: plain fence calls; the event is ours.
+            unsafe {
+                if job.after.0.GetCompletedValue() < job.after_value {
+                    if !event.is_invalid() && job.after.0.SetEventOnCompletion(job.after_value, event).is_ok() {
+                        WaitForSingleObject(event, INFINITE);
+                    } else {
+                        while job.after.0.GetCompletedValue() < job.after_value {
+                            std::thread::yield_now();
+                        }
+                    }
+                }
+            }
+            COUNTS[2].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+            copy(&job.copies);
+            // SAFETY: our fence.
+            if let Err(e) = unsafe { fence.0.Signal(job.value) } {
+                tracing::error!(error = %e, "card steps: the late gate could not be opened");
+            }
+        }
+    }
+
+    /// Before a gated submission's lists go to `queue`: the card waits there
+    /// until `copies` are done, which the gate does when `after` has reached
+    /// `after_value` (the flights before it have run). With no gate the
+    /// copies are done now (the bytes of before, as without the learning).
+    pub(super) fn before(device: &ID3D12Device, queue: &ID3D12CommandQueue, copies: Vec<(usize, usize, usize)>, after: &ID3D12Fence, after_value: u64) {
+        let Some(gate) = gate(device) else {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            copy(&copies);
+            return;
+        };
+        let mut next = gate.next.lock().unwrap_or_else(|e| e.into_inner());
+        let value = next.0 + 1;
+        // SAFETY: our fence, an open queue.
+        if unsafe { queue.Wait(&gate.fence.0, value) }.is_err() {
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            copy(&copies);
+            return;
+        }
+        next.0 = value;
+        let job = Job {
+            value,
+            after: Fence(after.clone()),
+            after_value,
+            copies,
+        };
+        if let Err(mpsc::SendError(job)) = next.1.send(job) {
+            // (No thread: open it at once rather than never.)
+            COUNTS[3].fetch_add(1, Ordering::Relaxed);
+            copy(&job.copies);
+            // SAFETY: our fence.
+            let _ = unsafe { gate.fence.0.Signal(value) };
+        }
+    }
+}
+
 impl Taken {
     pub(super) fn list(&self) -> &HostList {
         &self.own.list
+    }
+
+    /// LOCAL: right before the submission's lists are sent, if it is gated
+    /// ([`gate`]): the card's wait for the gate, and the gate's job behind
+    /// `value` of `after` (the flights before it).
+    pub(super) fn gate_before(
+        &self,
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        queue: &windows::Win32::Graphics::Direct3D12::ID3D12CommandQueue,
+        after: &windows::Win32::Graphics::Direct3D12::ID3D12Fence,
+        value: u64,
+    ) {
+        if !self.gated.is_empty() {
+            gate::before(device, queue, self.gated.clone(), after, value);
+        }
     }
 
     /// Whether step `i` of `list` is done by this.
@@ -874,9 +1039,12 @@ impl Host {
         let chosen = chosen?;
         // Every fill of the submission, taken or not: one done on the CPU is
         // done now too, not after the wait ([`late`]).
-        if late::on()
-            && does.iter().any(|d| matches!(*d, Does::Fill { src, len, .. } if late::written(src, src + len)))
-        {
+        let any_late = late::on()
+            && does.iter().any(|d| matches!(*d, Does::Fill { src, len, .. } if late::written(src, src + len)));
+        // LOCAL: with the gate ([`gate`]) such a submission is taken all
+        // the same: its fills of learned places get their bytes when the
+        // flights before it have run, not now, and the card waits for them.
+        if any_late && (!gate::on() || chosen.is_empty()) {
             late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
             return Err(WRITTEN_LATE);
         }
@@ -962,17 +1130,30 @@ impl Host {
                     None => continue,
                 },
             };
+            let late = any_late && matches!(does[i], Does::Fill { .. }) && late::written(src, src + len);
             ops.push(Op {
                 from: (from, src),
                 len,
                 at,
                 level,
                 to,
+                late,
             });
         }
         spent.next("steps on the card: the list");
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
+        };
+        // Fills of learned places read the gate's upload buffer, which the
+        // gate fills when the flights before have run ([`gate`]).
+        let late_up = match (any_late, own.late_up.as_ref()) {
+            (false, _) => None,
+            (true, Some((buffer, ptr))) => Some((buffer.clone(), *ptr)),
+            (true, None) => {
+                POOL.lock().unwrap_or_else(|e| e.into_inner()).push(own);
+                late::COUNTS[2].fetch_add(1, Ordering::Relaxed);
+                return Err(WRITTEN_LATE);
+            }
         };
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
@@ -984,7 +1165,9 @@ impl Host {
                 To::Copy(to, dst) => Some((to, *dst)),
                 _ => None,
             };
-            for (shadow, at) in std::iter::once((&op.from.0, op.from.1)).chain(to) {
+            // (A learned place is read from the gate's buffer, not its copy.)
+            let from = (!op.late).then_some((&op.from.0, op.from.1));
+            for (shadow, at) in from.into_iter().chain(to) {
                 let span = spans.entry(Arc::as_ptr(shadow) as usize).or_insert_with(|| (shadow.clone(), at, at + op.len));
                 (span.1, span.2) = (span.1.min(at), span.2.max(at + op.len));
             }
@@ -1002,12 +1185,25 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        // What the gate copies when the flights before have run: (to,
+        // from, bytes), the learned places of the fills on the card into its
+        // buffer at their place in the buffer between, and below those of
+        // the fills on the CPU into their upload memory.
+        let mut gated: Vec<(usize, usize, usize)> = Vec::new();
         for level in 0..=levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
             for op in ops.iter().filter(|op| op.level == level) {
                 let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
+                let read = match (&late_up, op.late) {
+                    (Some((buffer, ptr)), true) => {
+                        if places.contains_key(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)) {
+                            gated.push((ptr + op.at as usize, op.from.1, op.len));
+                        }
+                        (buffer, op.at, op.at, len)
+                    }
+                    _ => (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len),
+                };
                 // (Each place once.)
                 if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
                     reads.push(read);
@@ -1077,7 +1273,13 @@ impl Host {
                 }
             }
         }
+        if any_late {
+            gated.extend(cpu.iter().copied().filter(|&(_, src, len)| late::written(src, src + len)));
+            gate::COUNTS[0].fetch_add(1, Ordering::Relaxed);
+            gate::COUNTS[1].fetch_add(gated.len() as u64, Ordering::Relaxed);
+        }
         Ok(Some(Taken {
+            gated,
             own,
             steps,
             copied,
@@ -1097,7 +1299,12 @@ impl Host {
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
         let back = if late::on() { self.read_back_buffer(BETWEEN) } else { None };
-        Some(Own { list, between, back })
+        let late_up = if late::on() && gate::on() {
+            self.upload_buffer(BETWEEN).map(|(buffer, ptr)| (buffer, ptr as usize))
+        } else {
+            None
+        };
+        Some(Own { list, between, back, late_up })
     }
 }
 
@@ -1156,6 +1363,17 @@ pub(super) fn log(frames: f64) {
             c[2],
             late::COUNTS[3].load(Ordering::Relaxed)
         );
+        if gate::on() {
+            let g: Vec<f64> = gate::COUNTS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+            tracing::info!(
+                "card steps, the late gate (VICTORY_LATE_GATE), per frame: {:.2} submissions sent behind it instead of \
+                 waiting, {:.1} places copied by it, {:.2} ms it waited for flights (on its own thread), {:.2} opened at once",
+                g[0],
+                g[1],
+                g[2] / 1000.0,
+                g[3]
+            );
+        }
     }
     #[cfg(feature = "diagnostics")]
     {

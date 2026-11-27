@@ -5983,6 +5983,11 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // LOCAL: fills of places the title writes after sending get their
+            // bytes behind the flights before (`card_steps::gate`).
+            if let Some(taken) = own.as_ref() {
+                taken.gate_before(&self.device, &self.queue, &self.fence, *submitted - 1);
+            }
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
