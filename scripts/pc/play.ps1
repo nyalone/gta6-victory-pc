@@ -3,11 +3,13 @@
 # panel on the picture. The log goes to %LOCALAPPDATA%\victory\logs.
 # The game's volume is set to -Volume (0 to 1; 0.2) in the Windows mixer once
 # its sound starts.
-# Usage: play.ps1 [-More @{ VICTORY_X = '1' }] [-MainScreen] [-Volume 0.2]
-param([hashtable]$More = @{}, [switch]$MainScreen, [double]$Volume = 0.2)
+# -RayTracing: ray-traced lighting on (about half the frame rate).
+# Usage: play.ps1 [-More @{ VICTORY_X = '1' }] [-MainScreen] [-Volume 0.2] [-RayTracing]
+param([hashtable]$More = @{}, [switch]$MainScreen, [double]$Volume = 0.2, [switch]$RayTracing)
 . "$PSScriptRoot\common.ps1"
 if (-not $GameExe) { throw 'Set VICTORY_GAME_DIR or [paths].game_dir in victory.toml to your copy of the title.' }
 $settings = [ordered]@{}; foreach ($k in $PlaySettings.Keys) { $settings[$k] = $PlaySettings[$k] }
+if ($RayTracing) { $settings['VICTORY_BVH_BUILDER'] = '1'; $settings['VICTORY_AMBIENT_RT'] = '1.0,2.5,1.0' }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 Use-Settings $settings
 if (-not $MainScreen) { . "$PSScriptRoot\screen2.ps1" }

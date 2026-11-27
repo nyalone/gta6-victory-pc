@@ -39,13 +39,13 @@ $PlaySettings = [ordered]@{
     # Exact raw twins (fork #437) remove the device on this card (an unaligned
     # raw view: D3D12 asks 16 bytes): off.
     VICTORY_TWIN_EXACT = '0'
-    # Ray tracing on: without it the lighting resolve never runs and trees,
-    # white cloth and water come out magenta on RDNA 4 (avatarmanz #71).
-    VICTORY_BVH_BUILDER = '1'
-    # The traced indirect light kept in a band around the stand-in's estimate:
-    # no black rooms, no flicker. Brighter than the fork's 0.7,1.5 at 0.8.
+    # Ray tracing off: boat driving 45-48 ms a frame against 86 with it (runs
+    # c1/c2 against j3/j4); the indirect light comes from the stand-in's
+    # estimate, and the magenta probe filter keeps foliage, cloth and water
+    # right. play.ps1 -RayTracing turns it on (with the traced light kept in
+    # a band around the estimate, VICTORY_AMBIENT_RT).
+    VICTORY_BVH_BUILDER = '0'
     VICTORY_AMBIENT = '1.0'
-    VICTORY_AMBIENT_RT = '1.0,2.5,1.0'
     VICTORY_OUTPUT = '1920x1080'
     # The numbers panel (fps, frame time, GPU, VRAM, RAM) on the picture.
     VICTORY_PANEL = '1'

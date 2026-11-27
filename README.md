@@ -38,7 +38,8 @@ again after every update).
 ```
 
 The game opens on the second monitor without taking the focus from the first
-(`.\play.ps1 -MainScreen` for the main one). A controller works; so does the
+(`.\play.ps1 -MainScreen` for the main one), with ray tracing off and the
+game's volume at 20% (`-RayTracing`, `-Volume 0.5`). A controller works; so does the
 keyboard: WASD move, IJKL camera, Enter = A, Backspace = B, X, Y, Q/E =
 LB/RB, Z/C = LT/RT, Esc = Menu, Tab = View (map), arrows = d-pad. The panel
 in the corner shows fps, frame time, GPU, VRAM and RAM.
@@ -55,29 +56,37 @@ that matter on an RX 9070 XT:
 |---|---|
 | `VICTORY_SHADER_OPT=59` | AMD's RDNA 4 shader compiler crashes (`amdxc64.dll+0x861b9f`) on shaders written with the full clean-up pass. Part of the shader cache key: run `setup.ps1` after changing it |
 | `VICTORY_TWIN_EXACT=0` | Raw buffer views that do not start on 16 bytes remove the GPU device on this driver |
-| `VICTORY_BVH_BUILDER=1` | Ray-traced lighting on |
-| `VICTORY_AMBIENT=1.0`, `VICTORY_AMBIENT_RT=1.0,2.5,1.0` | Indirect light kept between 1 and 2.5 times an estimate from the frame: no black rooms, no flicker |
-| `VICTORY_OUTPUT=1920x1080` | The game renders at 1080p |
-
-`.\play.ps1 -More @{ VICTORY_BVH_BUILDER = '0' }` turns ray tracing off:
-about a third faster, with the indirect light from the estimate alone.
+| `VICTORY_PORT_CONSTANTS_ORDER_BATCH=1` | Indirect commands clamped one pass per run instead of one pass each between two full GPU waits: the GPU's frame 49.9 -> 36.6 ms |
+| `VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=1.0` | Ray tracing off; indirect light from an estimate of the frame. `-RayTracing` turns it on (with `VICTORY_AMBIENT_RT=1.0,2.5,1.0`: traced light kept between 1 and 2.5 times the estimate) at about half the frame rate |
+| `VICTORY_OUTPUT=1920x1080` | 1080p output; the title renders at 1280x720 and upscales |
 
 ## Performance (RX 9070 XT, Ryzen 7 9800X3D, 1080p)
 
-Median frame time in the world, five-minute runs (`scripts\pc\bench.ps1`):
+Frame times in the first boat mission, four-minute runs
+(`scripts\pc\bench.ps1`), Series X profile:
 
-| Scene | Ray tracing on | Ray tracing off |
+| Scene | Ray tracing off (default) | Ray tracing on |
 |---|---|---|
-| Opening (prison) | 100 ms (10 fps) | 67 ms (15 fps) |
-| First boat mission | 93-106 ms (9-11 fps) | 66-72 ms (14-15 fps) |
-| Town at night | about 150 ms (6-7 fps) | |
+| Cutscenes | 32-35 ms (30 fps, the title's own cap) | |
+| Driving the boat | 45-48 ms (21-22 fps) | 86-88 ms (11-12 fps) |
 
-Rendering at 720p instead of 1080p is barely faster: most of each frame is
-spent on the CPU, preparing and submitting the game's GPU work, not on the GPU
-itself. That is what is being worked on; the goal is 30 fps everywhere.
+The same scene took 72 ms (ray tracing off) and 93-106 ms (on) at the start
+of this build's work. The Series S profile measures the same here.
+
+Where the rest of the frame goes, driving the boat: the CPU (8 cores) is
+fully used by the title's threads and the layer's, and threads ready to run
+wait for a core (a timeline shows 12 ms a frame of that); the GPU is busy
+about 37 ms of each frame. The goal is 30 fps everywhere.
 
 ## What this build changes
 
+- **Late gate**: a submission that reads constants the title writes after
+  sending it no longer waits for every submission before it to finish. It is
+  sent at once behind a GPU wait, and a thread copies those constants in when
+  the work before it has run. Boat, ray tracing off: 72 -> 53.7 ms a frame.
+- Large physical-memory allocations backed by 2 MiB sections (Windows walks
+  a section's views for every large-page trade).
+- The game's volume set in the Windows mixer ([scripts/pc/volume.ps1](scripts/pc/volume.ps1)).
 - A view-table memory leak fixed: placed views no longer make a new table
   entry each time (stack garbage in their descriptions); a three-hour session
   had grown to 47 million entries (19 GB) and paged down to 2 fps.
