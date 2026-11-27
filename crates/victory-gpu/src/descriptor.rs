@@ -1186,12 +1186,28 @@ fn constant_of(i: u32, generation: u32) -> View {
 }
 
 /// A placed view's shape and its address.
+///
+/// LOCAL: words 1 and 13 of the resource description are the filler of its
+/// layout, which the title leaves holding whatever its stack held (see
+/// `resource::texture_at`, which leaves them out of its key for the same
+/// reason). In the shape they made a new shape of nearly every view: some
+/// 3,000 a second in the world, the 4,194,304 shapes full after 35 minutes,
+/// and from then on every view of placed memory a table entry that is never
+/// freed (47 million, 19 GB, after three hours: the process paged and the
+/// frame rate fell from 17 to 2 fps). They are left out here too;
+/// `VICTORY_PLACED_FILLER=1` keeps them, as before.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let mut resource = *resource;
+    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+        resource[1] = 0;
+        resource[13] = 0;
+    }
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, *resource, rest),
+        (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -1211,6 +1227,31 @@ impl Views {
         }
         if self.shapes.len() >= SHAPES {
             return None;
+        }
+        // LOCAL: which words make new shapes, against the shape made last
+        // (the resource description's 14, then the view's 14 kept); told
+        // every 65,536 shapes, which a title with a bounded number of kinds
+        // of textures and buffers never reaches.
+        if let Some(last) = self.shapes.last() {
+            static DIFFER: [std::sync::atomic::AtomicU32; 28] = [const { std::sync::atomic::AtomicU32::new(0) }; 28];
+            use std::sync::atomic::Ordering::Relaxed;
+            for i in 0..14 {
+                if last.1[i] != shape.1[i] {
+                    DIFFER[i].fetch_add(1, Relaxed);
+                }
+                if last.2[i] != shape.2[i] {
+                    DIFFER[14 + i].fetch_add(1, Relaxed);
+                }
+            }
+            if self.shapes.len().is_multiple_of(65_536) {
+                let counts: Vec<u32> = DIFFER.iter().map(|c| c.load(Relaxed)).collect();
+                tracing::warn!(
+                    shapes = self.shapes.len(),
+                    resource_words = ?&counts[..14],
+                    view_words = ?&counts[14..],
+                    "shapes of placed views keep growing: how often each word differed from the shape made before"
+                );
+            }
         }
         let at = self.shapes.len() as u32;
         self.shapes.push(shape);
