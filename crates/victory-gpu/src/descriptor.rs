@@ -1236,6 +1236,16 @@ fn placed_words(shape: u32, shape_generation: u8, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address | low)
 }
 
+/// LOCAL: how many shapes are kept before they are made over: all the
+/// records can number (unset), or fewer (`VICTORY_SHAPES_CAP=<n>`, to see
+/// shapes made over within minutes).
+fn shapes_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_SHAPES_CAP").ok().and_then(|v| v.trim().parse().ok()).map_or(SHAPES, |n: usize| n.clamp(1024, SHAPES))
+    })
+}
+
 /// LOCAL: shapes made over for others since the start (for the log).
 pub(crate) static SHAPES_MADE_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -1248,11 +1258,12 @@ impl Views {
     /// the world makes thousands of new ones a second.
     fn shape(&mut self, shape: Shape) -> Option<(u32, u8)> {
         use std::sync::atomic::Ordering::Relaxed;
+        let cap = shapes_cap();
         if let Some(&at) = self.shape_index.get(&shape) {
             self.shape_used[at as usize].store(true, Relaxed);
             return Some((at, self.shape_generations[at as usize]));
         }
-        if self.shapes.len() < SHAPES {
+        if self.shapes.len() < cap {
             let at = self.shapes.len() as u32;
             self.shapes.push(shape);
             self.shape_generations.push(0);
@@ -1262,9 +1273,9 @@ impl Views {
         }
         // Full: a clock sweep (at most two turns: the first clears the used
         // marks it passes).
-        for _ in 0..2 * SHAPES {
-            let at = self.hand;
-            self.hand = (self.hand + 1) % SHAPES;
+        for _ in 0..2 * cap {
+            let at = self.hand % cap;
+            self.hand = (at + 1) % cap;
             if self.shape_used[at].swap(false, Relaxed) {
                 continue;
             }
