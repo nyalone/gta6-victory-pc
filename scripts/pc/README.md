@@ -48,7 +48,8 @@ Driven through the keys file the build reads (`VICTORY_KEYS_FILE`, set by
 |---|---|
 | `pad.ps1 -Steps 'W:4;Enter:0.4;_:2'` | Hold keys for times (WASD move, IJKL camera, Enter=A, Back=B, X, Y, Q/E=LB/RB, Z/C=LT/RT, Esc=Menu, Tab=View, arrows=d-pad, F/H=stick clicks) |
 | `shot2.ps1` | Picture of the second monitor |
-| `autopilot.ps1` | Follows the pink GPS route or a blip on the minimap (boats, cars, on foot) |
+| `autopilot.ps1` | Follows the pink GPS route or a blip on the minimap (boats, cars, on foot); its heading reading is unreliable |
+| `nav.ps1` | Experimental: drives to the nearest pink blip or along the route, around land read off the minimap (rays across +-80 degrees), backs out when stuck; `-Car` for roads. Collects the first boat package; still circles fast targets and jams in narrow channels |
 | `drive.ps1` | Car driving in pulses for low frame rates |
 | `goto.ps1`, `combat.ps1` | Walk to a blip, fight on the way |
 | `failwatch.ps1` | Picks "Skip checkpoint" when a mission-failed menu shows |
