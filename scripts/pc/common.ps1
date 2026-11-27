@@ -32,6 +32,11 @@ $PlaySettings = [ordered]@{
     # a full GPU wait before and after: 1,098 passes a frame became 138, the
     # GPU 49.9 -> 36.6 ms and boat driving 52.8 -> 48.3 ms (runs s1/b1).
     VICTORY_PORT_CONSTANTS_ORDER_BATCH = '1'
+    # The threads a frame waits for (landing, the heaps' records, the late
+    # gate and their helpers) above normal priority: on 8 busy cores they
+    # waited behind streaming. Two A/B pairs, boat driving: 47.8/45.5 ms
+    # against 49.3/46.6, p90 57-59 against 60-67 (runs p1a/p0a, p1b/p0b).
+    VICTORY_CHAIN_PRIORITY = '1'
     # RX 9070 XT (RDNA 4): without the clean-up pass that makes AMD's shader
     # compiler fault at amdxc64.dll+0x861b9f. Part of the translation's key:
     # run `victory shaders <game dir>` and `victory warm` with it set.

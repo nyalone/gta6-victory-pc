@@ -878,6 +878,8 @@ pub(super) mod gate {
     }
 
     fn run(rx: &mpsc::Receiver<Job>, fence: &Fence) {
+        // Gated submissions stand on the card until this opens them.
+        crate::cores::keep_on_fast_cores("victory-late-gate");
         // SAFETY: an unnamed auto-reset event.
         let event: HANDLE = unsafe { CreateEventW(None, false, false, None) }.unwrap_or_default();
         for job in rx {
