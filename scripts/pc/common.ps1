@@ -28,6 +28,10 @@ $PlaySettings = [ordered]@{
     VICTORY_THIN = '1'; VICTORY_JOIN_PARTS = '8'; VICTORY_UPLOAD_AHEAD = '1'
     VICTORY_PORT_CONSTANTS = '1'; VICTORY_PORT_DESCRIPTORS = '1'; VICTORY_PORT_CBV = '1'
     VICTORY_PORT_GUARD = '1'; VICTORY_PORT_JOURNAL = '1'
+    # In-place indirect commands clamped one pass a run, not a pass each with
+    # a full GPU wait before and after: 1,098 passes a frame became 138, the
+    # GPU 49.9 -> 36.6 ms and boat driving 52.8 -> 48.3 ms (runs s1/b1).
+    VICTORY_PORT_CONSTANTS_ORDER_BATCH = '1'
     # RX 9070 XT (RDNA 4): without the clean-up pass that makes AMD's shader
     # compiler fault at amdxc64.dll+0x861b9f. Part of the translation's key:
     # run `victory shaders <game dir>` and `victory warm` with it set.
