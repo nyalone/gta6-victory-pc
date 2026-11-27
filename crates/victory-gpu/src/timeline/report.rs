@@ -194,6 +194,54 @@ impl Names {
         name
     }
 
+    /// LOCAL: the name of the function of ours at `address`, if it is one
+    /// (not data, not the standard library's, not the timeline's).
+    fn function_of_ours(&mut self, address: usize) -> Option<String> {
+        if !Self::module(address).2 {
+            return None;
+        }
+        let name = self.of(address);
+        let plain = name.trim_start_matches('<').trim_start_matches("impl$").trim_start_matches(|c: char| c.is_ascii_digit());
+        let function = name.contains("::")
+            && !name.contains("+0x")
+            && !name.starts_with("RNv")
+            && !name.starts_with("anon.")
+            && !["std::", "core::", "alloc::", "hashbrown::", "windows_core::", "windows::"].iter().any(|p| plain.starts_with(p))
+            && !name.contains("timeline::");
+        function.then(|| name.replace("victory_gpu::", "").replace("victory_hle::", "hle::"))
+    }
+
+    /// LOCAL: the first two words of `stack` that name functions of ours
+    /// (not data, not the standard library's): for a sample in the system's
+    /// code, the caller of ours it is working for, as near as a scan of the
+    /// stack tells.
+    fn ours(&mut self, stack: &[usize; DEPTH]) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        for &address in stack.iter().take_while(|a| **a != 0) {
+            if !Self::module(address).2 {
+                continue;
+            }
+            let name = self.of(address);
+            let plain = name.trim_start_matches('<').trim_start_matches("impl$").trim_start_matches(|c: char| c.is_ascii_digit());
+            let function = name.contains("::")
+                && !name.contains("+0x")
+                && !name.starts_with("RNv")
+                && !name.starts_with("anon.")
+                && !["std::", "core::", "alloc::", "hashbrown::", "windows_core::", "windows::"].iter().any(|p| plain.starts_with(p))
+                && !name.contains("timeline::");
+            if function {
+                let name = name.replace("victory_gpu::", "").replace("victory_hle::", "hle::");
+                if parts.last() != Some(&name) {
+                    parts.push(name);
+                }
+            }
+            if parts.len() == 2 {
+                break;
+            }
+        }
+        parts.join(" < ")
+    }
+
     /// Where a stack says the thread was: the innermost functions that are
     /// not the standard library's or this module's.
     fn site(&mut self, stack: &[usize; DEPTH]) -> String {
@@ -597,6 +645,88 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         sums.sort_by_key(|s| std::cmp::Reverse(s.1));
         let spans: Vec<String> = sums.iter().take(5).map(|(name, sum)| format!("{name} {:.1}", ms(*sum) / frames)).collect();
         let _ = writeln!(text, "  {:6.1} ran {:6.1} waited  {:36} {}", ran / frames, ms(waited) / frames, label(id), spans.join(", "));
+    }
+
+    // LOCAL: processor time by function, from the samples of every thread
+    // (`VICTORY_TIMELINE_ALL=1`), each weighted by the cycles its thread used
+    // since its last look. Ours by name; the title's code and the system's
+    // modules each as one.
+    let group = |id: u32| -> String {
+        let l = label(id);
+        if l.contains("victory-image") {
+            return "the title's threads".into();
+        }
+        match l.split('"').nth(1) {
+            Some(name) => name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '-' || c == ' ').to_string(),
+            None => "unnamed".into(),
+        }
+    };
+    let mut by_function: HashMap<String, (f64, HashMap<String, f64>)> = HashMap::new();
+    let mut by_site: HashMap<String, f64> = HashMap::new();
+    let mut sampled = 0.0;
+    // (Each sample counts the microseconds since the round before it.)
+    let mut inclusive: HashMap<String, f64> = HashMap::new();
+    for e in trace.events.iter().filter(|e| matches!(e.kind, Kind::Sample) && e.b > 0 && e.t0 >= start && e.t0 < stop) {
+        let spent = e.b as f64 / 1000.0;
+        // Inclusive: every function of ours on the stack, once.
+        if let Some(stack) = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)) {
+            let mut seen: Vec<String> = Vec::new();
+            for &address in stack.iter().take_while(|a| **a != 0) {
+                if let Some(name) = names.function_of_ours(address)
+                    && !seen.contains(&name)
+                {
+                    seen.push(name);
+                }
+            }
+            for name in seen {
+                *inclusive.entry(name).or_default() += spent;
+            }
+        }
+        sampled += spent;
+        let name = names.of(e.a as usize);
+        let function = match name.find("+0x") {
+            Some(i) if name.starts_with("victory-image") => {
+                let _ = i;
+                "the title's code".to_string()
+            }
+            Some(i) => name[..i].to_string(),
+            None => name.replace("victory_gpu::", "").replace("victory_hle::", "hle::"),
+        };
+        let entry = by_function.entry(function.clone()).or_default();
+        entry.0 += spent;
+        *entry.1.entry(group(e.thread)).or_default() += spent;
+        if !name.starts_with("victory-image") {
+            let site = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(String::new(), |s| names.ours(s));
+            *by_site.entry(format!("{function} < {site}")).or_default() += spent;
+        }
+    }
+    if sampled > 0.0 {
+        let _ = writeln!(
+            text,
+            "
+processor time by function, every thread sampled (VICTORY_TIMELINE_ALL=1), per frame: {:.1} ms in all; by whom",
+            sampled / frames
+        );
+        let mut functions: Vec<_> = by_function.into_iter().collect();
+        functions.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+        for (function, (sum, whom)) in functions.into_iter().take(70) {
+            let mut whom: Vec<_> = whom.into_iter().collect();
+            whom.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let whom: Vec<String> = whom.iter().take(3).map(|(g, s)| format!("{g} {:.1}", s / frames)).collect();
+            let _ = writeln!(text, "  {:7.2} ms  {function}  ({})", sum / frames, whom.join(", "));
+        }
+        let _ = writeln!(text, "\nof ours, inclusive (every function of ours on the sampled stacks, with what it called), per frame");
+        let mut inclusive: Vec<_> = inclusive.into_iter().collect();
+        inclusive.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (name, sum) in inclusive.into_iter().take(80) {
+            let _ = writeln!(text, "  {:7.2} ms  {name}", sum / frames);
+        }
+        let _ = writeln!(text, "\nwith what called it (ours, and the system's modules by our callers), per frame");
+        let mut sites: Vec<_> = by_site.into_iter().collect();
+        sites.sort_by(|a, b| b.1.total_cmp(&a.1));
+        for (site, sum) in sites.into_iter().take(60) {
+            let _ = writeln!(text, "  {:7.2} ms  {site}", sum / frames);
+        }
     }
 
     // Spans, all threads, each by name with what lies in it.

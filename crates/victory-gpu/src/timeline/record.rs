@@ -353,75 +353,331 @@ pub(crate) fn title_thread() {
 /// Looks every quarter of a millisecond where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
 /// on a value in memory has no event of its own).
+///
+/// LOCAL: with `VICTORY_TIMELINE_ALL=1`, every thread of the process instead,
+/// every two milliseconds: a thread found in one of the system's waits is
+/// left out; any other is running (or ready to) and its sample counts the
+/// time since the last round, with its stack unwound from a copy taken while
+/// it was stopped (`unwind`). The summary's "processor time by function"
+/// sums them.
 fn sample() {
     use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, GetThreadContext};
     use windows_sys::Win32::System::Threading::{
-        OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_SUSPEND_RESUME,
+        OpenThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME,
     };
-    /// `GetThreadContext` wants a 16-byte aligned context.
-    #[repr(C, align(16))]
-    struct Aligned(CONTEXT);
-    let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
+    let all = std::env::var_os("VICTORY_TIMELINE_ALL").is_some_and(|v| v == "1");
+    let me = thread();
+    let access = THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION;
+    let waits = wait_stubs();
+    if all {
+        // On busy cores, with the frame's threads above normal, a normal
+        // sampler went 450 ms without running: it runs first, and sleeps
+        // between rounds.
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        // SAFETY: this thread's own pseudo-handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+    }
+    let mut copy = vec![0u8; COPY + SLACK];
+    // (Thread, handle, the top of its stack, its cycles at the last round.)
+    // Only a thread whose cycles grew is stopped and looked at: stopping one
+    // in some of the system's waits holds this thread until the wait ends.
+    let mut open: Vec<(u32, *mut std::ffi::c_void, usize, u64)> = Vec::new();
+    let mut listed = 0u64;
+    let period = if all { frequency() / 500 } else { frequency() / 4000 };
+    let mut round = ticks();
     while on() {
-        for place in &TITLES {
-            let id = place.load(Ordering::Relaxed);
-            if id == 0 {
-                continue;
-            }
-            let thread = match open.iter().find(|o| o.0 == id) {
-                Some(o) => o.1,
-                None => {
+        if all && ticks() > listed + frequency() / 10 {
+            // Threads come and go: the list again every tenth of a second.
+            for id in process_threads() {
+                if id != me && !open.iter().any(|o| o.0 == id) {
                     // SAFETY: a thread of our own process.
-                    let handle = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, 0, id) };
-                    open.push((id, handle));
-                    handle
-                }
-            };
-            if thread.is_null() {
-                continue;
-            }
-            let mut words = [0usize; 64];
-            // SAFETY: zeroed is a valid CONTEXT; the thread is another one of
-            // this process and runs on before anything here allocates or
-            // locks; its stack is read from its pointer to the end of that
-            // page alone.
-            let at = unsafe {
-                let mut context = Aligned(std::mem::zeroed());
-                context.0.ContextFlags = CONTEXT_CONTROL_AMD64;
-                if SuspendThread(thread) == u32::MAX {
-                    continue;
-                }
-                let known = GetThreadContext(thread, &mut context.0) != 0;
-                if known {
-                    let sp = context.0.Rsp as usize & !7;
-                    let n = ((sp | 0xfff) + 1 - sp) / 8;
-                    for (i, word) in words.iter_mut().enumerate().take(n) {
-                        *word = (sp as *const usize).add(i).read_volatile();
+                    let handle = unsafe { OpenThread(access, 0, id) };
+                    if !handle.is_null() {
+                        let mut cycles = 0;
+                        // SAFETY: our handle.
+                        unsafe { QueryThreadCycleTime(handle, &mut cycles) };
+                        open.push((id, handle, stack_top(handle), cycles));
                     }
                 }
-                ResumeThread(thread);
-                if known { context.0.Rip as usize } else { 0 }
-            };
-            let t = ticks();
-            // What lies near the instruction may be a return address; where
-            // the instruction is the system's, all of it may tell something.
-            let mut frames = [0usize; DEPTH];
-            let near = words.iter().copied().filter(|w| *w != 0 && (at >> 40 == 0x7f || w.abs_diff(at) < 0x1000_0000));
-            for (frame, word) in frames.iter_mut().zip(near) {
-                *frame = word;
             }
-            put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
+            listed = ticks();
         }
-        let until = ticks() + frequency() / 4000;
+        let micros = ((ticks() - round) as f64 * 1e6 / frequency() as f64) as u64;
+        round = ticks();
+        if all {
+            for (id, handle, top, last) in open.iter_mut() {
+                let mut cycles = 0;
+                // SAFETY: our handle.
+                if unsafe { QueryThreadCycleTime(*handle, &mut cycles) } == 0 || cycles == *last {
+                    continue;
+                }
+                *last = cycles;
+                look(*id, *handle, micros.max(1), *top, &waits, &mut copy);
+            }
+        } else {
+            for place in &TITLES {
+                let id = place.load(Ordering::Relaxed);
+                if id == 0 {
+                    continue;
+                }
+                let (handle, top) = match open.iter().find(|o| o.0 == id) {
+                    Some(o) => (o.1, o.2),
+                    None => {
+                        // SAFETY: a thread of our own process.
+                        let handle = unsafe { OpenThread(access, 0, id) };
+                        let top = if handle.is_null() { 0 } else { stack_top(handle) };
+                        open.push((id, handle, top, 0));
+                        (handle, top)
+                    }
+                };
+                if !handle.is_null() {
+                    look(id, handle, 0, top, &[], &mut copy);
+                }
+            }
+        }
+        let until = round + period;
+        if all {
+            while ticks() + frequency() / 1000 < until {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
         while ticks() < until {
             std::hint::spin_loop();
         }
     }
-    for (_, handle) in open {
-        // SAFETY: opened above.
-        unsafe { CloseHandle(handle) };
+    for (_, handle, _, _) in open {
+        if !handle.is_null() {
+            // SAFETY: opened above.
+            unsafe { CloseHandle(handle) };
+        }
     }
+}
+
+/// The process's threads by number (a snapshot).
+fn process_threads() -> Vec<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    let mut ids = Vec::new();
+    // SAFETY: a snapshot of our own, walked with a sized entry, closed.
+    unsafe {
+        let own = GetCurrentProcessId();
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return ids;
+        }
+        let mut entry = THREADENTRY32 {
+            dwSize: size_of::<THREADENTRY32>() as u32,
+            ..Default::default()
+        };
+        let mut more = Thread32First(snapshot, &mut entry) != 0;
+        while more {
+            if entry.th32OwnerProcessID == own {
+                ids.push(entry.th32ThreadID);
+            }
+            more = Thread32Next(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    ids
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn QueryThreadCycleTime(thread: *mut std::ffi::c_void, cycles: *mut u64) -> i32;
+}
+
+/// Bytes of a thread's stack copied at a sample, and zeros after them that
+/// an unwind may read past the copy into.
+const COPY: usize = 16 << 10;
+const SLACK: usize = 64 << 10;
+
+/// The system's waits: a thread whose instruction is in one is blocked.
+fn wait_stubs() -> Vec<usize> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    let ntdll: &[&[u8]] = &[
+        b"NtWaitForSingleObject\0",
+        b"NtWaitForMultipleObjects\0",
+        b"NtDelayExecution\0",
+        b"NtWaitForAlertByThreadId\0",
+        b"NtRemoveIoCompletion\0",
+        b"NtRemoveIoCompletionEx\0",
+        b"NtSignalAndWaitForSingleObject\0",
+        b"NtWaitForWorkViaWorkerFactory\0",
+        b"NtWaitForKeyedEvent\0",
+        b"NtReadFile\0",
+        b"NtDeviceIoControlFile\0",
+    ];
+    let win32u: &[&[u8]] = &[
+        b"NtUserMsgWaitForMultipleObjectsEx\0",
+        b"NtUserGetMessage\0",
+        b"NtUserWaitMessage\0",
+        b"NtGdiDdDDIWaitForSynchronizationObjectFromCpu\0",
+        b"NtGdiDdDDIWaitForVerticalBlankEvent\0",
+    ];
+    let mut out = Vec::new();
+    for (module, functions) in [(&b"ntdll.dll\0"[..], ntdll), (&b"win32u.dll\0"[..], win32u)] {
+        // SAFETY: plain lookups by name.
+        unsafe {
+            let m = GetModuleHandleA(module.as_ptr());
+            if m.is_null() {
+                continue;
+            }
+            for f in functions {
+                if let Some(at) = GetProcAddress(m, f.as_ptr()) {
+                    out.push(at as usize);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The top (highest address) of a thread's stack, from its environment
+/// block; 0 if not known.
+fn stack_top(thread: *mut std::ffi::c_void) -> usize {
+    #[repr(C)]
+    struct Basic {
+        exit: i32,
+        teb: usize,
+        client: [usize; 2],
+        affinity: usize,
+        priority: i32,
+        base: i32,
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQueryInformationThread(thread: *mut std::ffi::c_void, class: i32, out: *mut std::ffi::c_void, len: u32, returned: *mut u32) -> i32;
+    }
+    let mut basic = Basic { exit: 0, teb: 0, client: [0; 2], affinity: 0, priority: 0, base: 0 };
+    // SAFETY: class 0 (basic information) into a structure of its layout; the
+    // block is this process's, its second word the stack's top.
+    unsafe {
+        if NtQueryInformationThread(thread, 0, (&raw mut basic).cast(), size_of::<Basic>() as u32, std::ptr::null_mut()) < 0 || basic.teb == 0 {
+            return 0;
+        }
+        ((basic.teb + 8) as *const usize).read_volatile()
+    }
+}
+
+/// A sample of thread `id` (`thread`, a handle that may suspend it and read
+/// its context): where it is and its stack, with `used` (microseconds it
+/// counts for; 0: none). Left out if its instruction is in one of `waits`.
+fn look(id: u32, thread: *mut std::ffi::c_void, used: u64, top: usize, waits: &[usize], copy: &mut [u8]) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, GetThreadContext};
+    use windows_sys::Win32::System::Threading::{ResumeThread, SuspendThread};
+    /// `GetThreadContext` wants a 16-byte aligned context.
+    #[repr(C, align(16))]
+    struct Aligned(CONTEXT);
+    // SAFETY: zeroed is a valid CONTEXT.
+    let mut context = Aligned(unsafe { std::mem::zeroed() });
+    context.0.ContextFlags = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64;
+    let mut n = 0usize;
+    // SAFETY: the thread is another one of this process; while it is stopped
+    // nothing here allocates or locks; its stack is read from its pointer up
+    // to its top, at most COPY bytes, into our buffer.
+    unsafe {
+        if SuspendThread(thread) == u32::MAX {
+            return;
+        }
+        let known = GetThreadContext(thread, &mut context.0) != 0;
+        let rip = context.0.Rip as usize;
+        let waiting = known && waits.iter().any(|&w| rip.wrapping_sub(w) < 0x20);
+        if known && !waiting {
+            let sp = context.0.Rsp as usize;
+            if top > sp {
+                n = (top - sp).min(COPY);
+                std::ptr::copy_nonoverlapping(sp as *const u8, copy.as_mut_ptr(), n);
+            }
+        }
+        ResumeThread(thread);
+        if !known || waiting {
+            return;
+        }
+    }
+    copy[n..COPY].fill(0);
+    let frames = unwind(&context.0, copy, n);
+    let t = ticks();
+    put_of(id, Kind::Sample, if used > 0 { "a cpu sample" } else { "a sample" }, (t, t), context.0.Rip, used, keep(frames));
+}
+
+/// The return addresses of a stack copied at a sample (its first `n` bytes
+/// in `copy`, from the stack pointer of `at`), unwound with the system's
+/// tables of our and the system's modules; where a frame's register is not
+/// in the copy, the walk stops.
+fn unwind(at: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT, copy: &[u8], n: usize) -> [usize; DEPTH] {
+    use windows_sys::Win32::System::Diagnostics::Debug::{RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER};
+    let mut frames = [0usize; DEPTH];
+    frames[0] = at.Rip as usize;
+    if n < 16 {
+        return frames;
+    }
+    let mut c = *at;
+    let (sp, base) = (at.Rsp, copy.as_ptr() as u64);
+    // Addresses on the copied stack, moved onto the copy.
+    let moved = |v: u64| if v >= sp && v < sp + n as u64 { base + (v - sp) } else { v };
+    let inside = |v: u64| v >= base && v + 8 <= base + n as u64;
+    c.Rsp = moved(c.Rsp);
+    c.Rbp = moved(c.Rbp);
+    c.Rbx = moved(c.Rbx);
+    c.Rsi = moved(c.Rsi);
+    c.Rdi = moved(c.Rdi);
+    c.R12 = moved(c.R12);
+    c.R13 = moved(c.R13);
+    c.R14 = moved(c.R14);
+    c.R15 = moved(c.R15);
+    for frame in frames.iter_mut().skip(1) {
+        if !inside(c.Rsp) {
+            break;
+        }
+        let mut image = 0u64;
+        // SAFETY: a lookup in the loaded modules' tables.
+        let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut image, std::ptr::null_mut()) };
+        if entry.is_null() {
+            // A leaf: its return address is on top.
+            // SAFETY: inside the copy.
+            c.Rip = unsafe { (c.Rsp as *const u64).read_unaligned() };
+            c.Rsp += 8;
+        } else {
+            // SAFETY: the entry's unwind data, in its module's image.
+            let frame_register = unsafe { *((image + (*entry).Anonymous.UnwindData as u64 + 3) as *const u8) } & 0x0f;
+            if frame_register != 0 {
+                let value = match frame_register {
+                    3 => c.Rbx,
+                    5 => c.Rbp,
+                    6 => c.Rsi,
+                    7 => c.Rdi,
+                    12 => c.R12,
+                    13 => c.R13,
+                    14 => c.R14,
+                    15 => c.R15,
+                    _ => 0,
+                };
+                if !inside(value) {
+                    break;
+                }
+            }
+            let (mut data, mut establisher) = (std::ptr::null_mut(), 0u64);
+            // SAFETY: the context's stack and frame register lie in the copy,
+            // with zeros after it for what is read past it.
+            unsafe { RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, c.Rip, entry, &mut c, &mut data, &mut establisher, std::ptr::null_mut()) };
+        }
+        if c.Rip == 0 {
+            break;
+        }
+        c.Rbp = moved(c.Rbp);
+        c.Rbx = moved(c.Rbx);
+        c.Rsi = moved(c.Rsi);
+        c.Rdi = moved(c.Rdi);
+        c.R12 = moved(c.R12);
+        c.R13 = moved(c.R13);
+        c.R14 = moved(c.R14);
+        c.R15 = moved(c.R15);
+        *frame = c.Rip as usize;
+    }
+    frames
 }
 
 /// `frames` among the stacks: its place, plus one.
