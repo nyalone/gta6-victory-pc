@@ -1097,6 +1097,15 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// LOCAL: each shape's generation (its records carry it: a record of a
+    /// shape since made over for another names nothing, not the other) and
+    /// whether a record of it was made or read since the clock hand last
+    /// passed it. Buffer views of placed memory have a shape for each size
+    /// (thousands a second in the world): with the shapes full, the one
+    /// not used for longest is made over ([`Views::shape`]).
+    shape_generations: Vec<u8>,
+    shape_used: Vec<std::sync::atomic::AtomicBool>,
+    hand: usize,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1110,6 +1119,9 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    shape_generations: Vec::new(),
+    shape_used: Vec::new(),
+    hand: 0,
 });
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
@@ -1130,6 +1142,11 @@ const CONSTANT_ADDRESS_BITS: u32 = 47;
 /// memory, which lies below 1 TiB. The 22 bits above them number its shape.
 const PLACED_ADDRESS_BITS: u32 = 40;
 const SHAPES: usize = 1 << (62 - PLACED_ADDRESS_BITS);
+/// LOCAL: a placed view's address is a multiple of 16 (else the view is a
+/// table entry): its four low bits, always 0, carry the generation of its
+/// shape in the record instead ([`Views::shape_generations`]).
+const SHAPE_GENERATION_BITS: u32 = 4;
+const SHAPE_GENERATION_MASK: u64 = (1 << SHAPE_GENERATION_BITS) - 1;
 
 /// A view of placed memory without its address: whether it is unordered
 /// access, the resource description, and the view's words but the two that
@@ -1212,58 +1229,71 @@ fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, 
     )
 }
 
-/// The record words that name the view of placed memory at `address` with
-/// shape number `shape`.
-fn placed_words(shape: u32, address: u64) -> [u32; 2] {
-    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
+/// The record words that name the view of placed memory at `address` (a
+/// multiple of 16) with shape number `shape` of generation `shape_generation`.
+fn placed_words(shape: u32, shape_generation: u8, address: u64) -> [u32; 2] {
+    let low = u64::from(shape_generation) & SHAPE_GENERATION_MASK;
+    kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address | low)
 }
 
+/// LOCAL: shapes made over for others since the start (for the log).
+pub(crate) static SHAPES_MADE_OVER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape) -> Option<u32> {
+    /// The number of `shape` and its generation: a new one if it is not
+    /// there yet. With the shapes full, the one the clock hand finds not
+    /// used since it last passed is made over (under a new generation, so
+    /// its old records name nothing instead of the new shape): buffer views
+    /// of placed memory have a shape for each size and element count, and
+    /// the world makes thousands of new ones a second.
+    fn shape(&mut self, shape: Shape) -> Option<(u32, u8)> {
+        use std::sync::atomic::Ordering::Relaxed;
         if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
+            self.shape_used[at as usize].store(true, Relaxed);
+            return Some((at, self.shape_generations[at as usize]));
         }
-        if self.shapes.len() >= SHAPES {
-            return None;
+        if self.shapes.len() < SHAPES {
+            let at = self.shapes.len() as u32;
+            self.shapes.push(shape);
+            self.shape_generations.push(0);
+            self.shape_used.push(std::sync::atomic::AtomicBool::new(true));
+            self.shape_index.insert(shape, at);
+            return Some((at, 0));
         }
-        // LOCAL: which words make new shapes, against the shape made last
-        // (the resource description's 14, then the view's 14 kept); told
-        // every 65,536 shapes, which a title with a bounded number of kinds
-        // of textures and buffers never reaches.
-        if let Some(last) = self.shapes.last() {
-            static DIFFER: [std::sync::atomic::AtomicU32; 28] = [const { std::sync::atomic::AtomicU32::new(0) }; 28];
-            use std::sync::atomic::Ordering::Relaxed;
-            for i in 0..14 {
-                if last.1[i] != shape.1[i] {
-                    DIFFER[i].fetch_add(1, Relaxed);
-                }
-                if last.2[i] != shape.2[i] {
-                    DIFFER[14 + i].fetch_add(1, Relaxed);
-                }
+        // Full: a clock sweep (at most two turns: the first clears the used
+        // marks it passes).
+        for _ in 0..2 * SHAPES {
+            let at = self.hand;
+            self.hand = (self.hand + 1) % SHAPES;
+            if self.shape_used[at].swap(false, Relaxed) {
+                continue;
             }
-            if self.shapes.len().is_multiple_of(65_536) {
-                let counts: Vec<u32> = DIFFER.iter().map(|c| c.load(Relaxed)).collect();
-                tracing::warn!(
-                    shapes = self.shapes.len(),
-                    resource_words = ?&counts[..14],
-                    view_words = ?&counts[14..],
-                    "shapes of placed views keep growing: how often each word differed from the shape made before"
-                );
+            let old = self.shapes[at];
+            if self.shape_index.get(&old) == Some(&(at as u32)) {
+                self.shape_index.remove(&old);
             }
+            self.shapes[at] = shape;
+            let generation = (self.shape_generations[at] + 1) & SHAPE_GENERATION_MASK as u8;
+            self.shape_generations[at] = generation;
+            self.shape_used[at].store(true, Relaxed);
+            self.shape_index.insert(shape, at as u32);
+            SHAPES_MADE_OVER.fetch_add(1, Relaxed);
+            return Some((at as u32, generation));
         }
-        let at = self.shapes.len() as u32;
-        self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
-        Some(at)
+        None
     }
 
-    /// The view of placed memory [`placed_words`] named.
+    /// The view of placed memory [`placed_words`] named; `None` if its shape
+    /// was made over since.
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1) & !SHAPE_GENERATION_MASK;
+        let at = (payload >> PLACED_ADDRESS_BITS) as usize;
+        let &(unordered, resource, rest) = self.shapes.get(at)?;
+        if u64::from(self.shape_generations[at]) != payload & SHAPE_GENERATION_MASK {
+            return None;
+        }
+        self.shape_used[at].store(true, std::sync::atomic::Ordering::Relaxed);
         let mut desc = [0u32; 16];
         desc[..10].copy_from_slice(&rest[..10]);
         (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
@@ -1318,13 +1348,19 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
-                if address >> PLACED_ADDRESS_BITS == 0 {
+                if address >> PLACED_ADDRESS_BITS == 0 && address & SHAPE_GENERATION_MASK == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
+                    let known = {
+                        let views = views_read();
+                        views.shape_index.get(&shape).map(|&at| {
+                            views.shape_used[at as usize].store(true, Relaxed);
+                            (at, views.shape_generations[at as usize])
+                        })
+                    };
                     let shape = known.or_else(|| views_write().shape(shape));
-                    if let Some(shape) = shape {
+                    if let Some((shape, shape_generation)) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
-                        return placed_words(shape, address);
+                        return placed_words(shape, shape_generation, address);
                     }
                 }
             }
@@ -2028,14 +2064,21 @@ mod tests {
         let at = slots.as_ptr() as u64;
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        // LOCAL: words 1 and 13 are the layout's filler: a shape leaves
+        // them out (unless VICTORY_PLACED_FILLER=1).
+        let kept = std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1");
+        let mut shaped = resource;
+        if !kept {
+            (shaped[1], shaped[13]) = (0, 0);
+        }
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == resource || *r == shaped,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == shaped).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2043,13 +2086,13 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, shaped, desc)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, shaped, desc)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
@@ -2066,6 +2109,43 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// LOCAL: a placed view's record carries its shape's generation in the
+    /// address's four low bits: a record whose shape was made over since
+    /// names nothing; an address that is no multiple of 16 is a table entry.
+    #[test]
+    fn placed_records_carry_their_shapes_generation() {
+        if !inline() {
+            return;
+        }
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let at = slots.as_ptr() as u64;
+        let resource: [u32; 14] = std::array::from_fn(|k| 0x5ab0_0000 + 0x10 * k as u32);
+        let mut desc: [u32; 16] = std::array::from_fn(|k| 0x5ac0_0000 + k as u32);
+        (desc[10], desc[11]) = (0x4940_0000, 0xd);
+        create_placed_srv(null, &resource, &desc, at);
+        let mut shaped = resource;
+        (shaped[1], shaped[13]) = (0, 0);
+        if std::env::var_os("VICTORY_PLACED_FILLER").is_none_or(|v| v != "1") {
+            assert_eq!(view(at), Some(View::Placed(false, shaped, desc)));
+        }
+        // SAFETY: the slot is in `slots`.
+        let record = unsafe { *(at as *const [u32; 3]) };
+        assert_eq!(record[2] >> KIND_SHIFT, PLACED);
+        // Another generation of the same shape: nothing.
+        let other = [record[0], record[1] ^ 1, record[2]];
+        // SAFETY: as above.
+        unsafe { *(at as *mut [u32; 3]) = other };
+        assert_eq!(view(at), None, "a record of an older generation");
+        // Not a multiple of 16: a table entry, named whole as before.
+        (desc[10], desc[11]) = (0x4940_0008, 0xd);
+        create_placed_srv(null, &resource, &desc, at);
+        // SAFETY: as above.
+        let record = unsafe { *(at as *const [u32; 3]) };
+        assert_eq!(record[2] >> KIND_SHIFT, 0, "a table entry");
+        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
     }
 
     /// A released resource's views go stale; the same view of a new
