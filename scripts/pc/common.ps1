@@ -2,13 +2,14 @@
 # settings the RX 9070 XT / Ryzen 7 9800X3D PC plays with.
 #
 # $RepoRoot  this repository
-# $VictoryExe  the build (VICTORY_EXE, else target\diag\victory.exe:
-#            cargo build --locked --profile diag -p victory --features diagnostics)
+# $VictoryExe  the build (VICTORY_EXE, else target\release\victory.exe:
+#            cargo build --locked --release -p victory; the diag profile with
+#            --features diagnostics adds the measuring, at 2-3 ms a frame)
 # $GameExe   your own copy of the title (VICTORY_GAME_DIR, else
 #            [paths].game_dir in victory.toml)
 # $Work      %LOCALAPPDATA%\victory: the keys file, logs, pictures, bench saves
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..\..").Path
-$VictoryExe = if ($env:VICTORY_EXE) { $env:VICTORY_EXE } else { Join-Path $RepoRoot 'target\diag\victory.exe' }
+$VictoryExe = if ($env:VICTORY_EXE) { $env:VICTORY_EXE } else { Join-Path $RepoRoot 'target\release\victory.exe' }
 $GameDir = $env:VICTORY_GAME_DIR
 if (-not $GameDir -and (Test-Path "$RepoRoot\victory.toml")) {
     $m = Select-String -Path "$RepoRoot\victory.toml" -Pattern "^\s*game_dir\s*=\s*['""](.+?)['""]" | Select-Object -First 1

@@ -23,7 +23,7 @@ Not affiliated with or endorsed by the game's developer or publisher.
 ```powershell
 git clone https://github.com/nyalone/gta6-victory-pc
 cd gta6-victory-pc
-cargo build --locked --profile diag -p victory --features diagnostics
+cargo build --locked --release -p victory
 .\setup.ps1 -GameDir "D:\Games\GTA"
 ```
 

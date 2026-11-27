@@ -14,7 +14,7 @@ if (-not (Test-Path victory.toml)) {
 . "$PSScriptRoot\scripts\pc\common.ps1"
 if (-not (Test-Path $VictoryExe)) {
     'building (first time: about 20 minutes)'
-    cargo build --locked --profile diag -p victory --features diagnostics
+    cargo build --locked --release -p victory
 }
 Use-Settings $PlaySettings
 'translating shaders (a few minutes)'
