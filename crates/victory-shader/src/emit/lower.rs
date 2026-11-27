@@ -27,11 +27,6 @@ pub(super) mod intersect;
 
 type Why = &'static str;
 
-/// `DB_SHADER_CONTROL` bits: the program exports depth (`Z_EXPORT_ENABLE`);
-/// depth and stencil are tested before it runs (`DEPTH_BEFORE_SHADER`).
-const Z_EXPORT: u32 = 1;
-const DEPTH_BEFORE_SHADER: u32 = 1 << 12;
-
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
