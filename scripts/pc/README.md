@@ -47,6 +47,12 @@ Driven through the keys file the build reads (`VICTORY_KEYS_FILE`, set by
 | Script | What it does |
 |---|---|
 | `pad.ps1 -Steps 'W:4;Enter:0.4;_:2'` | Hold keys for times (WASD move, IJKL camera, Enter=A, Back=B, X, Y, Q/E=LB/RB, Z/C=LT/RT, Esc=Menu, Tab=View, arrows=d-pad, F/H=stick clicks) |
+| keys file axes | Besides keys, the file takes part-way stick and trigger values: `LX=-0.4 LY=1 RX=0.5 RY=0 LT=0.6 RT=0.5` (sticks -1 to 1, up and right positive; triggers 0 to 1). Keys push a stick all the way, which at 15-20 fps oversteers every car and swings the camera half round; part-way values walk in straight lines and steer gently |
+| `stepdrive.ps1` | Car driver for low frame rates: each step snaps the camera behind the car (right stick click), reads the route's bearing off the minimap, drives a short burst with the stick part-way toward it, backs out or takes the game's RESET when stuck. Drove 0.9 mi of Key Lento streets in about 25 minutes, unattended |
+| `footgo.ps1 [-Cyan]` | On foot: turns the camera toward the target, then walks straight; the in-world marker when it is in the picture, else the minimap blip; `-OffE`/`-OffN` aim at a point beside the blip |
+| `compass.ps1 -Heading 270` | Walks a compass direction by the minimap's N marker (camera-proof); `-StopOnText` stops when the objective text goes |
+| `servo.ps1` | Boats (and `-Foot` walking): steers at the blip or route, around land; stops on fail screens |
+| `drive2.ps1`, `probe.ps1` | Continuous analog driver (boats); tries 16 directions until the objective text goes |
 | `shot2.ps1` | Picture of the second monitor |
 | `autopilot.ps1` | Follows the pink GPS route or a blip on the minimap (boats, cars, on foot); its heading reading is unreliable |
 | `nav.ps1` | Experimental: drives to the nearest pink blip or along the route, around land read off the minimap (rays across +-80 degrees), backs out when stuck; `-Car` for roads. Collects the first boat package; still circles fast targets and jams in narrow channels |

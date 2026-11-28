@@ -113,6 +113,45 @@ trait Source: Send {
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
     fn rumble(&mut self, slot: usize, low: u16, high: u16);
+    /// Stick and trigger values a driving program set (the keys file's
+    /// `LX=-0.3`-style entries), for the stand-in pad; none by default.
+    fn axes(&mut self) -> Option<PadState> {
+        None
+    }
+}
+
+/// The stand-in pad's sticks and triggers from `NAME=value` entries:
+/// `LX`/`LY`/`RX`/`RY` from -1 to 1 (up and right positive), `LT`/`RT` from
+/// 0 to 1. Keys only push a stick all the way; a program steering a car at
+/// a low frame rate needs part of the way. Entries that are not axes, or not
+/// numbers, are left out; values are clamped to their range.
+fn axes_from(text: &str) -> Option<PadState> {
+    let mut pad = PadState::default();
+    let mut any = false;
+    for entry in text.split([' ', ',', '\n', '\r', '\t']) {
+        let Some((name, value)) = entry.split_once('=') else {
+            continue;
+        };
+        let Ok(value) = value.trim().parse::<f32>() else {
+            continue;
+        };
+        if !value.is_finite() {
+            continue;
+        }
+        let stick = value.clamp(-1.0, 1.0);
+        let trigger = value.clamp(0.0, 1.0);
+        match name.trim() {
+            "LX" => pad.left_x = stick,
+            "LY" => pad.left_y = stick,
+            "RX" => pad.right_x = stick,
+            "RY" => pad.right_y = stick,
+            "LT" => pad.left_trigger = trigger,
+            "RT" => pad.right_trigger = trigger,
+            _ => continue,
+        }
+        any = true;
+    }
+    any.then_some(pad)
 }
 
 fn fallback(keys: &[KeyState]) -> PadState {
@@ -430,12 +469,12 @@ impl Hub {
 
     /// Reads the host once; device callbacks run on the calling thread.
     fn poll(&self) {
-        let (pads, keys) = {
+        let (pads, keys, axes) = {
             let mut source = lock(&self.source);
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
-            (pads, source.keys())
+            (pads, source.keys(), source.axes())
         };
-        let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
+        let events = self.state().poll(&self.devices, self.one_pad, pads, keys, axes);
         self.deliver(events);
     }
 
@@ -481,11 +520,14 @@ impl State {
         one_pad: bool,
         pads: [Option<PadState>; PADS],
         keys: Vec<KeyState>,
+        axes: Option<PadState>,
     ) -> Vec<Event> {
         let now = now();
         let mut events = std::mem::take(&mut self.pending);
+        // The stand-in pad: the keys, and the axes a program set.
+        let stand_in = axes.map_or_else(|| fallback(&keys), |axes| merged(fallback(&keys), axes));
         if one_pad {
-            let pad = pads.into_iter().flatten().fold(fallback(&keys), merged);
+            let pad = pads.into_iter().flatten().fold(stand_in, merged);
             self.update(devices, FALLBACK, Some(Value::Pad(pad)), now, &mut events);
             self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
             return events;
@@ -494,7 +536,7 @@ impl State {
         for (slot, pad) in pads.into_iter().enumerate() {
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        let fallback = (!any_pad).then(|| Value::Pad(fallback(&keys)));
+        let fallback = (!any_pad).then(|| Value::Pad(stand_in));
         self.update(devices, FALLBACK, fallback, now, &mut events);
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
         events
@@ -1238,6 +1280,10 @@ mod host {
                 .collect()
         }
 
+        fn axes(&mut self) -> Option<PadState> {
+            live_axes()
+        }
+
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
@@ -1274,20 +1320,32 @@ mod host {
     /// held while they are there, with or without focus: a program drives
     /// the title by rewriting the file (read again every 30 ms at most).
     fn live() -> Vec<u8> {
+        live_file().1
+    }
+
+    /// The axes the keys file sets (`LX=-0.3 RT=0.5`, see `axes_from`).
+    fn live_axes() -> Option<PadState> {
+        live_file().2
+    }
+
+    /// The keys file, read again every 30 ms at most: when it was read, the
+    /// keys it names, and the axes it sets.
+    fn live_file() -> (Option<Instant>, Vec<u8>, Option<PadState>) {
+        type Held = (Option<Instant>, Vec<u8>, Option<PadState>);
         static PATH: LazyLock<Option<std::path::PathBuf>> =
             LazyLock::new(|| std::env::var_os("VICTORY_KEYS_FILE").map(std::path::PathBuf::from));
-        static HELD: std::sync::Mutex<(Option<Instant>, Vec<u8>)> = std::sync::Mutex::new((None, Vec::new()));
+        static HELD: std::sync::Mutex<Held> = std::sync::Mutex::new((None, Vec::new(), None));
         let Some(path) = PATH.as_ref() else {
-            return Vec::new();
+            return (None, Vec::new(), None);
         };
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
         if held.0.is_none_or(|at| at.elapsed() >= Duration::from_millis(30)) {
-            held.1 = std::fs::read_to_string(path)
-                .map(|text| text.split([' ', ',', '\n', '\r', '\t']).filter_map(key_named).collect())
-                .unwrap_or_default();
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            held.1 = text.split([' ', ',', '\n', '\r', '\t']).filter_map(key_named).collect();
+            held.2 = super::axes_from(&text);
             held.0 = Some(Instant::now());
         }
-        held.1.clone()
+        held.clone()
     }
 
     fn scripted() -> Vec<u8> {
@@ -1375,6 +1433,20 @@ mod tests {
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
             self.0.lock().unwrap().rumble.push((slot, low, high));
         }
+    }
+
+    #[test]
+    fn the_keys_file_sets_axes_part_of_the_way() {
+        let pad = axes_from("C LX=-0.25 RT=0.6\nLY=2 LT=-1 RX=x Q").unwrap();
+        assert_eq!((pad.left_x, pad.right_trigger, pad.left_y, pad.left_trigger), (-0.25, 0.6, 1.0, 0.0));
+        assert_eq!(pad.right_x, 0.0);
+        assert!(axes_from("C W Enter").is_none());
+        // Merged with the keys: the one pushed further.
+        let keys = [KeyState { virtual_key: b'A', ..Default::default() }];
+        let both = merged(fallback(&keys), pad);
+        assert_eq!(both.left_x, -1.0);
+        let only = merged(fallback(&[]), pad);
+        assert_eq!(only.left_x, -0.25);
     }
 
     fn fake() -> (&'static Hub, Arc<Mutex<FakeHost>>) {

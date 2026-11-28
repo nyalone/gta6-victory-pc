@@ -104,13 +104,14 @@ public static class MiniNav2 {
     }
 
     // The nearest pink blip: angle (0 up, + clockwise) and distance, or NaN.
+    public static double MinR = 14;
     public static double[] Blip(double ax, double ay) {
         double best = 1e9; int bx = 0, by = 0;
         for (int y = 2; y < H - 2; y++)
             for (int x = 2; x < W - 2; x++) {
                 if (!Pink(At(x, y))) continue;
                 double dx = x - ax, dy = y - ay, r = dx * dx + dy * dy;
-                if (r < 14 * 14) continue;
+                if (r < MinR * MinR) continue;
                 if (r < best) { best = r; bx = x; by = y; }
             }
         if (best >= 1e9) return new double[] { double.NaN, double.NaN };
