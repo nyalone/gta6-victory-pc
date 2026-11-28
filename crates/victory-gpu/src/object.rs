@@ -71,6 +71,17 @@ pub(crate) extern "system" fn add_ref(this: This) -> u32 {
     unsafe { &*this }.refs.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// A reference more to `this`, only while it still has one: `false` when its
+/// count already reached 0 (it is being freed). For a lookup that finds an
+/// object under a table's lock and uses it after the lock is let go
+/// ([`crate::resource::alias_of`]).
+pub(crate) fn add_ref_alive(this: This) -> bool {
+    // SAFETY: `this` is one of our objects, not freed yet (the caller holds the
+    // lock its table is changed under, and an object leaves the table first).
+    let refs = &unsafe { &*this }.refs;
+    refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n > 0).then(|| n + 1)).is_ok()
+}
+
 pub(crate) extern "system" fn release(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     let refs = &unsafe { &*this }.refs;

@@ -97,6 +97,22 @@ about 37 ms of each frame. The goal is 30 fps everywhere.
 - `shader-info` can dump one shader (`VICTORY_DUMP=<hash>`) to compile it alone.
 - Automation in [scripts/pc](scripts/pc/README.md): input through a file, a
   minimap autopilot, mission-fail skipping, benchmarks.
+- The keys file takes part-way stick and trigger values (`LX=-0.4 RT=0.5`),
+  so scripts steer cars and the camera gently at 15-20 fps; with the
+  stop-and-go car driver and the camera-turning walker in scripts/pc, the
+  first Jason mission (Gone Fishing) was played through to its save.
+- The water light's tile lists take a slot a lane, right at any wave width:
+  a host that runs a console wave as two 32-lane waves lost tiles and drew
+  dark 16 x 16 blocks on open water (`VICTORY_WATER_TILE_SLOTS=0`: off). Kept
+  on for every card; the blocks were not reproduced on this card in the
+  boat-scene runs, so the gain here is unconfirmed.
+- A texture a placed view aliases is held while its texels are copied: the
+  title could free it in between (a copy from freed memory or from the next
+  texture at that address). This was the patchwork of other textures' pieces
+  on Cal's shirt in the boat cutscene: clean in 4 of 4 runs with the hold,
+  against about one run in four without it (frame times unchanged).
+- Views moved to the first level with tiles keep the title's minimum level
+  of detail (it counts from the texture's level 0).
 
 Technical notes on the layer, its switches and its renderer patches are in
 [docs/base-notes.md](docs/base-notes.md) and [docs/architecture.md](docs/architecture.md).
@@ -106,8 +122,11 @@ Technical notes on the layer, its switches and its renderer patches are in
 Built on [VIctory](https://github.com/Marvisak/VIctory) by Marvisak and its
 contributors, and the community forks whose work is merged here (avatarmanz,
 fxceless, DexNom, Belobug and others; their commits keep their authors). Full
-list in [docs/base-notes.md](docs/base-notes.md#credits). This build's
-changes were made with [Claude Code](https://claude.com/claude-code).
+list in [docs/base-notes.md](docs/base-notes.md#credits). The water tile-slot
+idea is xss3009's (VIctory-NVIDIA forks), as hyphennn wrote it for
+victory-fork; the alias pin follows CwWwWwW's fix (victory-fork #1336) and the
+minimum-level fix victory-fork #1210. This build's changes were made with
+[Claude Code](https://claude.com/claude-code).
 
 ## License
 
